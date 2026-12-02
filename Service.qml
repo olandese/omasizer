@@ -188,6 +188,26 @@ Item {
     onExited: if (root.registerAgain) root.register()
   }
 
+  // Windows minimized before the shell started are known from the start.
+  Process {
+    running: true
+    command: ["timeout", "-k", "1", "2", "hyprctl", "clients", "-j"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var list = JSON.parse(text)
+          for (var i = 0; Array.isArray(list) && i < list.length; i++) {
+            var window = list[i] || {}
+            var address = String(window.address || "").replace(/^0x/, "")
+            if (window.workspace && window.workspace.name === "special:minimized" && /^[0-9a-f]+$/.test(address))
+              root.minimized[address] = true
+          }
+        } catch (e) {}
+      }
+    }
+  }
+
   // Turning OmaSizer off, or the shell going away, takes its keys and right-click hook
   // with it; Hyprland would otherwise keep them until its config reloads.
   // It calls the hook already loaded, so it works even when the plugin's files are already gone.
