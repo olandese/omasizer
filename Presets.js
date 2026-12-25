@@ -38,6 +38,13 @@ function menuColumns(count) {
   return empty(5) < empty(4) ? 5 : 4
 }
 
+// The focused window's address, for a command that can wait behind others while the focus moves
+// on. "" when it isn't on the workspace shown (or none is), for the script to ask Hyprland.
+function focusedAddress(window, workspace) {
+  var address = window ? String(window.address || "").replace(/^0x/, "") : ""
+  return /^[0-9a-f]+$/.test(address) && window.workspace && window.workspace === workspace ? "0x" + address : ""
+}
+
 var MAX_LAYOUTS = 20
 var MAX_ZONES = 16
 var MAX_PRESETS = 50
@@ -244,9 +251,23 @@ function gapSides(value) {
 function monitorArea(monitor) {
   if (!monitor || !(monitor.scale > 0) || !(monitor.width > 0) || !(monitor.height > 0)) return null
   var px = Number(monitor.transform) % 2 === 1 ? [monitor.height, monitor.width] : [monitor.width, monitor.height]
-  var r = Array.isArray(monitor.reserved) && monitor.reserved.length === 4 ? monitor.reserved.map(Number) : [0, 0, 0, 0]
+  // A list from Quickshell's lastIpcObject is no JavaScript array: Array.isArray says false for it.
+  var r = monitor.reserved && monitor.reserved.length === 4 ? Array.prototype.map.call(monitor.reserved, Number) : [0, 0, 0, 0]
   return [(Number(monitor.x) || 0) + r[0], (Number(monitor.y) || 0) + r[1],
     Math.floor(px[0] / monitor.scale) - r[0] - r[2], Math.floor(px[1] / monitor.scale) - r[1] - r[3]]
+}
+
+// Whether a fullscreen window, from Hyprland's client JSON, covers its monitor, from its monitor
+// JSON: on the scrolling layout it stays fullscreen when its column is scrolled aside. Data that is
+// missing, or older than its being fullscreen, counts as covering it.
+function coversMonitor(window, monitor) {
+  if (!window || !window.fullscreen || !window.at || !window.size || !monitor || !(monitor.scale > 0)) return true
+  var x = Number(window.at[0]) - (Number(monitor.x) || 0), y = Number(window.at[1]) - (Number(monitor.y) || 0)
+  var rotated = Number(monitor.transform) % 2 === 1
+  var width = (rotated ? monitor.height : monitor.width) / monitor.scale, height = (rotated ? monitor.width : monitor.height) / monitor.scale
+  // More than half of it on the screen, both ways.
+  function shown(from, size, whole) { return Math.min(from + size, whole) - Math.max(from, 0) > whole / 2 }
+  return shown(x, Number(window.size[0]), width) && shown(y, Number(window.size[1]), height)
 }
 
 // Where a zone's window goes in an area, border and titlebar included: the outer gap from the
@@ -260,6 +281,65 @@ function zoneFrame(area, zone, outer, innerHalf) {
   var top = area[1] + o[0] + zone[1] * h + (zone[1] > 0 ? i[0] : 0)
   var bottom = area[1] + o[0] + (zone[1] + zone[3]) * h - (zone[1] + zone[3] < 0.999 ? i[2] : 0)
   return [Math.round(left), Math.round(top), Math.max(1, Math.round(right - left)), Math.max(1, Math.round(bottom - top))]
+}
+
+// The shape to preview a choice of windows in: the middle of their own shapes (width over
+// height), so tall windows get tall previews. One that is very long or tall doesn't stretch it.
+function previewAspect(windows) {
+  var sum = 0, count = 0
+  for (var i = 0; windows && i < windows.length; i++) {
+    var w = windows[i] ? Number(windows[i].width) : 0, h = windows[i] ? Number(windows[i].height) : 0
+    if (!(w > 0) || !(h > 0) || !isFinite(w) || !isFinite(h)) continue
+    sum += Math.log(Math.max(0.5, Math.min(w / h, 2)))
+    count++
+  }
+  return count ? Math.exp(sum / count) : 1.6
+}
+
+// The columns that make `count` previews of one shape largest in a space: { columns, width, height },
+// the size being a preview's own. Around each go `padX` and `padY`, and `gap` between them; neither
+// side gets longer than `longest`.
+function previewGrid(count, aspect, width, height, padX, padY, gap, longest) {
+  var best = previewFit(count, aspect, width, height, padX, padY, gap, longest)
+  best.width = Math.max(1, Math.floor(best.width))
+  best.height = Math.max(1, Math.floor(best.width / aspect))
+  return best
+}
+
+function previewFit(count, aspect, width, height, padX, padY, gap, longest) {
+  var best = { columns: 1, width: 0, height: 0 }
+  for (var columns = 1; columns <= Math.max(1, count); columns++) {
+    var rows = Math.ceil(Math.max(1, count) / columns)
+    var byWidth = (width - gap * (columns - 1)) / columns - padX
+    var byHeight = ((height - gap * (rows - 1)) / rows - padY) * aspect
+    var w = Math.min(byWidth, byHeight, longest, longest * aspect)
+    if (w > best.width) best = { columns: columns, width: w, height: 0 }
+  }
+  return best
+}
+
+// Where to choose the window for a zone: the zone itself, or, when its previews would be narrower
+// than `least` there, as much of the way from it to the whole `screen` as makes them `roomy`.
+// Boxes are [x, y, width, height]; `chromeX` and `chromeY` is what the card keeps for itself.
+function chooserBox(zone, screen, count, aspect, chromeX, chromeY, padX, padY, gap, longest, least, roomy) {
+  var width = function(box) {
+    return previewFit(count, aspect, box[2] - chromeX, box[3] - chromeY, padX, padY, gap, longest).width
+  }
+  if (!screen || width(zone) >= least) return zone
+  var enough = Math.min(roomy, longest, longest * aspect), box = zone
+  for (var step = 1; step <= GRID; step++) {
+    box = zone.map(function(v, i) { return v + (screen[i] - v) * step / GRID })
+    if (width(box) >= enough) break
+  }
+  return box.map(Math.round)
+}
+
+// The preview a row below (`down`) or above the one at `index`, in its column. Below a preview with
+// a shorter last row under it comes that row's last one; past either end it goes round.
+function previewRow(index, down, columns, count) {
+  if (!(count > 0)) return 0
+  var column = index % columns, row = Math.floor(index / columns), rows = Math.ceil(count / columns)
+  return Math.min((row + (down ? 1 : rows - 1)) % rows * columns + column, count - 1)
 }
 
 // Whether `zone` lies inside `outer`, give or take rounding.

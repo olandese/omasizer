@@ -73,28 +73,49 @@ Item {
     return Presets.moveConflict(root.binds, growKeys)
   }
 
-  // A bar saw the pointer come back while a window was dragged over it: the window was let go.
   // The settings tab last open, to open again next time, while the shell runs.
   property int settingsTab: 0
 
-  // Where the window being dragged was before: { address, box: [x, y, width, height] }.
+  // Where the window being dragged was before: { address, box: [x, y, width, height, workspace] }. It stands
+  // until the hook says the drag is over, which can be a moment after Hyprland's own event.
   property var dragFrom: null
+
+  // Nothing is dragged any more, as far as is known: the hook that would say so has gone, or the window.
+  function forgetDrag() {
+    letGoLate.stop()
+    root.drag = null
+    root.dragFrom = null
+    root.dragging = ""
+  }
+
+  // Hyprland focused the dragged window again: it was let go. The hook hears of that too, and tells
+  // where the pointer was, a moment later; only if it doesn't, the window is dropped where the
+  // pointer was last.
+  Timer {
+    id: letGoLate
+    property string address: ""
+    interval: 150
+    onTriggered: {
+      root.letGo(address)
+      if (root.dragging === address) root.dragging = ""
+    }
+  }
 
   function letGo(address) {
     var drag = root.drag
     if (!drag || drag.address !== address) return
     root.dropped(drag.address, drag.x, drag.y, drag.monitor)
     root.drag = null
-    root.dragFrom = null
     root.dragging = ""
   }
 
-  // Puts a window in a zone of the layout at `layoutIndex`; without an address, the focused one.
+  // Puts a window in a zone of the layout at `layoutIndex`, on the screen whose bar it was picked
+  // from; without an address, the focused one. `dragged` says it was dropped there.
   // With "Choose which windows go where" on, bin/omasizer may offer to choose which windows go in
   // the layout's other zones: then the menu opens to ask, the window already in its zone.
   property var asking: null
 
-  function place(layoutIndex, zone, address) {
+  function place(layoutIndex, zone, address, monitor, dragged) {
     var layout = root.settings.layouts[layoutIndex]
     if (!layout || !(zone >= 0 && zone < layout.zones.length) || (address && !/^0x[0-9a-f]+$/.test(address))) return
     var ask = root.settings.assist && layout.zones.length > 1
@@ -104,7 +125,8 @@ Item {
       if (root.settings.assistMinimized) command.push("--minimized")
     }
     // A window dropped from the bar leaves the place it was dragged from, not the one it was let go at.
-    var from = address && root.dragFrom && root.dragFrom.address === address ? root.dragFrom.box : null
+    var from = dragged && root.dragFrom && root.dragFrom.address === address ? root.dragFrom.box : null
+    if (/^[A-Za-z0-9_.:-]+$/.test(monitor || "")) command.splice(1, 0, "--monitor", monitor)
     if (from) command.splice(1, 0, "--from", from.join(","))
     command = command.concat(["--layout", JSON.stringify(layout.zones), "--span", String(zone), String(zone)])
     if (address) command.push(address)
@@ -115,6 +137,11 @@ Item {
     var tag = "snap-" + Date.now() + "-" + Math.floor(Math.random() * 1e6)
     root.asking = { tag: tag, zones: layout.zones, first: zone, last: zone }
     root.run(command, tag)
+  }
+
+  // The menu opened meanwhile: the answer still to come is for a choice the user has left.
+  function forgetAsking() {
+    root.asking = null
   }
 
   onAnswered: function(tag, output) {
@@ -199,7 +226,8 @@ Item {
     }
     var clicks = "{ titlebar = " + (root.settings.titlebarClick !== false) + ", border = " + (root.settings.borderClick !== false) + " }"
     var reset = root.reloaded ? "omasizer_state = nil omasizer_mouse = nil if omasizer_drag then "
-      + "pcall(function() omasizer_drag.idle:set_enabled(false) end) pcall(function() omasizer_drag.fast:set_enabled(false) end) end "
+      + "pcall(function() omasizer_drag.idle:set_enabled(false) end) pcall(function() omasizer_drag.fast:set_enabled(false) end) "
+      + "pcall(function() omasizer_drag.focus:remove() end) end "
       + "omasizer_drag = nil " : ""
     root.reloaded = false
     hookLoader.command = ["timeout", "-k", "1", "2", "hyprctl", "eval", reset + "omasizer_unload = nil omasizer_owner = \"" + root.owner + "\" omasizer_shortcut = \"" + shortcut
@@ -221,10 +249,7 @@ Item {
       root.settings = next
       root.settingsLoaded = true
       if (changed) root.register()
-      if (!next.snapBar) {
-        root.drag = null
-        root.dragging = ""
-      }
+      if (!next.snapBar) root.forgetDrag()
     }
     onLoadFailed: {
       root.settingsLoaded = true
@@ -322,7 +347,8 @@ Item {
     // A minimized window chosen for a zone comes back from the dock in its own zone: it must
     // not settle into another one, as a window the dock brings back would.
     var last = String(next.command[next.command.length - 1] || "").replace(/^0x/, "")
-    if (next.command.indexOf("--alone") >= 0 && root.minimized[last]) root.placing[last] = true
+    runner.placing = next.command.indexOf("--alone") >= 0 && root.minimized[last] ? last : ""
+    if (runner.placing) root.placing[last] = true
     runner.tag = next.tag
     runner.ends = 0
     runner.pending = true
@@ -333,6 +359,8 @@ Item {
   Process {
     id: runner
     property string tag: ""
+    // The minimized window it brings back, if any.
+    property string placing: ""
     // A run is over once it has exited and its output has ended, in either order.
     property int ends: 0
     property bool pending: false
@@ -345,6 +373,8 @@ Item {
     function ended() {
       if (++runner.ends < 2) return
       runner.pending = false
+      // Still in the dock, it never came back: it settles as usual when the dock restores it.
+      if (runner.placing) delete root.placing[runner.placing]
       if (runner.tag) root.answered(runner.tag, runnerOutput.text)
       Qt.callLater(root.runNext)
     }
@@ -372,28 +402,31 @@ Item {
     function onRawEvent(event) {
       if (event && String(event.name) === "configreloaded") {
         root.reloaded = true
+        root.forgetDrag()
         root.register()
         if (!gapsReader.running) gapsReader.running = true
       }
       // The hook's word on a dragged window: "omasizer_drag:away|end:<address>",
       // "omasizer_drag:at|drop:<address>,<x>,<y>,<monitor>", or, with the place the window
-      // leaves, "omasizer_drag:start:<address>,<x>,<y>,<width>,<height>".
+      // leaves, "omasizer_drag:start:<address>,<x>,<y>,<width>,<height>,<workspace>".
       if (event && String(event.name) === "custom") {
-        var began = /^omasizer_drag:start:(0x[0-9a-f]+),(-?[0-9]+),(-?[0-9]+),([0-9]+),([0-9]+)$/.exec(String(event.data || ""))
+        var began = /^omasizer_drag:start:(0x[0-9a-f]+),(-?[0-9]+),(-?[0-9]+),([0-9]+),([0-9]+),(-?[0-9]+)$/.exec(String(event.data || ""))
         if (began && root.settings.snapBar) {
-          root.dragFrom = { address: began[1], box: [Number(began[2]), Number(began[3]), Number(began[4]), Number(began[5])] }
+          letGoLate.stop()
+          root.dragFrom = { address: began[1], box: [Number(began[2]), Number(began[3]), Number(began[4]), Number(began[5]), Number(began[6])] }
           root.dragging = began[1]
         }
         var said = /^omasizer_drag:(at|away|drop|end):(0x[0-9a-f]+)(?:,(-?[0-9]+),(-?[0-9]+),([^,]*))?$/.exec(String(event.data || ""))
         var placed = said && (said[1] === "at" || said[1] === "drop")
         if (said && root.settings.snapBar && placed === (said[3] !== undefined)) {
-          var told = placed ? { address: said[2], x: Number(said[3]), y: Number(said[4]), monitor: said[5], time: Date.now() } : null
+          var told = placed ? { address: said[2], x: Number(said[3]), y: Number(said[4]), monitor: said[5] } : null
           if (said[1] === "at") {
             root.dragging = said[2]
             root.drag = told
           } else if (said[1] === "away") {
             if (root.drag && root.drag.address === said[2]) root.drag = null
           } else {
+            letGoLate.stop()
             if (said[1] === "drop") root.dropped(told.address, told.x, told.y, told.monitor)
             root.drag = null
             root.dragFrom = null
@@ -406,12 +439,8 @@ Item {
       if (event && String(event.name) === "activewindowv2" && root.dragging) {
         var focused = "0x" + String(event.data || "").replace(/^0x/, "")
         if (focused === root.dragging) {
-          if (root.drag && root.drag.address === focused) {
-            root.letGo(focused)
-          } else {
-            root.dragging = ""
-            root.dragFrom = null
-          }
+          letGoLate.address = focused
+          letGoLate.restart()
         }
       }
       // A closed window's address can come back on a new window, so what OmaSizer
@@ -421,6 +450,7 @@ Item {
         if (/^(0x)?[0-9a-f]+$/.test(address))
           Quickshell.execDetached([root.pluginDir + "bin/omasizer", "--forget", address])
         delete root.minimized[address.replace(/^0x/, "")]
+        if (root.dragging === "0x" + address.replace(/^0x/, "")) root.forgetDrag()
       }
       // A window that has just opened fills a free zone of its workspace's layout, once Omarchy's
       // floating mode has floated and tagged it. openwindow gives the address without its 0x first.

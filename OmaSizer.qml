@@ -41,6 +41,8 @@ Item {
   property int windowHeight: 0
   // The window Restore acts on, and where it was before OmaSizer moved it, or null.
   property string restoreAddress: ""
+  // The window focused when the menu opened, or "": the one placed when none was right-clicked.
+  property string focusedAddress: ""
   property var restorePlace: null
   // How many windows on that window's workspace OmaSizer moved and noted, for Restore workspace.
   property int restoreCount: 0
@@ -190,6 +192,7 @@ Item {
     var active = Hyprland.activeToplevel ? String(Hyprland.activeToplevel.address || "") : ""
     if (active && active.indexOf("0x") !== 0) active = "0x" + active
     root.restoreAddress = root.address || (/^0x[0-9a-f]+$/.test(active) ? active : "")
+    root.focusedAddress = Presets.focusedAddress(Hyprland.activeToplevel, Hyprland.focusedWorkspace)
     root.restorePlace = null
     root.restoreCount = 0
     if (root.restoreAddress) {
@@ -207,6 +210,9 @@ Item {
     }
 
     root.view = "menu"
+    root.pendingOffer = ""
+    offerTimeout.stop()
+    if (root.service && typeof root.service.forgetAsking === "function") root.service.forgetAsking()
     root.assist = null
     root.assistTag = ""
     root.selectedIndex = 0
@@ -266,7 +272,7 @@ Item {
     var command = [root.pluginDir + "bin/omasizer", "--assist", mode]
     if (minimized) command.push("--minimized")
     command = command.concat(["--layout", JSON.stringify(zones), "--span", String(first), String(last)])
-    if (root.address) command.push(root.address)
+    if (root.address || root.focusedAddress) command.push(root.address || root.focusedAddress)
     root.assistLayout = zones
     root.assistSpan = [first, last]
     root.assistTag = "assist-" + Date.now() + "-" + Math.floor(Math.random() * 1e6)
@@ -280,28 +286,34 @@ Item {
   // the zones to fill among them, and windows by Hyprland address.
   function validAssist(plan) {
     var address = /^0x[0-9a-f]+$/
+    var stable = /^[0-9a-f]+$/
     return !!plan && typeof plan === "object" && address.test(String(plan.window))
+      && stable.test(String(plan.stableId)) && Number.isInteger(plan.workspace)
       && Array.isArray(plan.zones) && plan.zones.every(function(box) {
         return Array.isArray(box) && box.length === 4 && box.every(function(n) { return typeof n === "number" && isFinite(n) }) && box[2] > 0 && box[3] > 0
       })
       && Array.isArray(plan.free) && plan.free.length > 0 && plan.free.every(function(i) { return Number.isInteger(i) && i >= 0 && i < plan.zones.length })
       && Array.isArray(plan.windows) && plan.windows.length > 0 && plan.windows.every(function(w) {
-        return !!w && address.test(String(w.address)) && (w.zone === null || w.zone === undefined || (Number.isInteger(w.zone) && w.zone >= 0 && w.zone < plan.zones.length))
+        return !!w && address.test(String(w.address)) && stable.test(String(w.stableId)) && (w.zone === null || w.zone === undefined || (Number.isInteger(w.zone) && w.zone >= 0 && w.zone < plan.zones.length))
       })
   }
 
   function offerWhenReady() {
     if (!root.pendingOffer || !panel.targetMonitor) return
     var offer = root.pendingOffer
+    // An overlay that has just opened counts as on the first screen until Hyprland puts it on the
+    // focused one: on another screen than the offer's, it waits for that.
+    var wanted = JSON.parse(offer).monitor
+    if (wanted && panel.targetMonitor.name !== wanted) return
     root.pendingOffer = ""
     offerTimeout.stop()
     if (root.opened && root.view === "assist" && !root.assist) root.startAssist(offer)
   }
 
-  // An overlay that never reaches a screen gives up on the offer.
+  // An overlay that never reaches the offer's screen gives up on it.
   Timer {
     id: offerTimeout
-    interval: 3000
+    interval: 1500
     onTriggered: if (root.pendingOffer) {
       root.pendingOffer = ""
       root.dismiss()
@@ -334,7 +346,7 @@ Item {
     if (!root.assist || !chosen || !root.service) return
     var script = root.pluginDir + "bin/omasizer"
     var zone = String(root.assist.free[root.assistStep])
-    root.service.run([script, "--alone", "--layout", JSON.stringify(root.assistLayout), "--span", zone, zone, chosen.address])
+    root.service.run([script].concat(root.assistExpect(chosen), ["--alone", "--layout", JSON.stringify(root.assistLayout), "--span", zone, zone, chosen.address]))
     root.assistChosen = root.assistChosen.concat([chosen.address])
     root.assistWindows = root.assistWindows.filter(function(w, i) { return i !== index })
     root.assistStep++
@@ -343,9 +355,45 @@ Item {
     hoverGate.reset()
     if (root.assistStep < root.assist.free.length && root.assistWindows.length) return
     if (root.assistWindows.length)
-      root.service.run([script, "--reflow", "--chosen", JSON.stringify(root.assistChosen), "--layout", JSON.stringify(root.assistLayout), "--span",
-        String(root.assistSpan[0]), String(root.assistSpan[1]), root.assist.window])
+      root.service.run([script].concat(root.assistExpect(root.assist), ["--reflow", "--chosen", JSON.stringify(root.assistChosen),
+        "--offered", JSON.stringify(root.assist.windows.map(function(w) { return [w.address, String(w.stableId)] })), "--layout", JSON.stringify(root.assistLayout), "--span",
+        String(root.assistSpan[0]), String(root.assistSpan[1]), root.assist.window]))
     root.dismiss()
+  }
+
+  // What the script checks before it moves a window of the plan: that it is still the same one, on
+  // the same workspace.
+  function assistExpect(window) {
+    return ["--expect", window.stableId + "," + root.assist.workspace]
+  }
+
+  // A window that closes while the user chooses is no longer there to choose; with none left, or
+  // the placed window gone, there is nothing to ask.
+  function assistClosed(address) {
+    // An offer still waiting for its screen loses it too.
+    if (root.pendingOffer) {
+      var offer = JSON.parse(root.pendingOffer)
+      offer.windows = offer.windows.filter(function(w) { return w.address !== address })
+      if (address === offer.window || !offer.windows.length) {
+        root.pendingOffer = ""
+        offerTimeout.stop()
+        root.dismiss()
+      } else root.pendingOffer = JSON.stringify(offer)
+      return
+    }
+    if (!root.assist) return
+    var at = root.assistWindows.findIndex(function(w) { return w.address === address })
+    if (at >= 0) root.assistWindows = root.assistWindows.filter(function(w, i) { return i !== at })
+    if (address === root.assist.window || !root.assistWindows.length) root.dismiss()
+    else if (at >= 0 && (at < root.assistPick || root.assistPick >= root.assistWindows.length)) root.assistPick--
+  }
+
+  Connections {
+    target: Hyprland
+    enabled: !!root.assist || root.pendingOffer !== ""
+    function onRawEvent(event) {
+      if (event && String(event.name) === "closewindow") root.assistClosed("0x" + String(event.data || "").replace(/^0x/, ""))
+    }
   }
 
   // The window already in the zone to fill comes selected, so Enter keeps it there.
@@ -517,6 +565,7 @@ Item {
         Keys.onPressed: function(event) {
           var digit = event.key - Qt.Key_1
           var shift = (event.modifiers & Qt.ShiftModifier) && event.key !== Qt.Key_Backtab
+          // Left and Right as they are in every language: the zones of a layout show places on the screen.
           var back = event.key === Qt.Key_Up || event.key === Qt.Key_K || event.key === Qt.Key_Left || event.key === Qt.Key_H || event.key === Qt.Key_Backtab
           var forward = event.key === Qt.Key_Down || event.key === Qt.Key_J || event.key === Qt.Key_Right || event.key === Qt.Key_L || event.key === Qt.Key_Tab
           if (event.key === Qt.Key_Escape) root.dismiss()
@@ -790,17 +839,32 @@ Item {
       readonly property var monitor: panel.targetMonitor
       readonly property var box: root.assist && root.assistStep < root.assist.free.length
         ? root.assist.zones[root.assist.free[root.assistStep]] : null
-      readonly property real inset: Style.space(8)
+      // Where the card goes: the zone, or more of the screen when the previews don't fit it.
+      readonly property var area: {
+        if (!assistView.box || !assistView.monitor) return null
+        var usable = Presets.monitorArea(assistView.monitor.lastIpcObject)
+        var gap = Style.gapsOut
+        return Presets.chooserBox(assistView.box, usable ? [usable[0] + gap, usable[1] + gap, usable[2] - gap * 2, usable[3] - gap * 2] : null,
+          root.assistWindows.length, Presets.previewAspect(root.assistWindows),
+          assistCard.contentLeftInset + assistCard.contentRightInset,
+          assistCard.contentTopInset + assistCard.contentBottomInset + assistHeader.height + assistColumn.spacing,
+          assistGrid.pad * 2, assistGrid.labelHeight + assistGrid.pad * 2, assistGrid.spacing, Style.space(420), Style.space(48), Style.space(160))
+      }
 
       Item {
         id: assistKeys
         focus: root.view === "assist"
         Keys.onPressed: function(event) {
           var digit = event.key - Qt.Key_1
-          var back = event.key === Qt.Key_Up || event.key === Qt.Key_K || event.key === Qt.Key_Left || event.key === Qt.Key_H || event.key === Qt.Key_Backtab
-          var forward = event.key === Qt.Key_Down || event.key === Qt.Key_J || event.key === Qt.Key_Right || event.key === Qt.Key_L || event.key === Qt.Key_Tab
+          var up = event.key === Qt.Key_Up || event.key === Qt.Key_K
+          var down = event.key === Qt.Key_Down || event.key === Qt.Key_J
+          // The previews run from right to left in a right-to-left language.
+          var along = Util.readingKey(event, true)
+          var back = along === Qt.Key_Left || event.key === Qt.Key_Backtab
+          var forward = along === Qt.Key_Right || event.key === Qt.Key_Tab
           if (event.key === Qt.Key_Escape) root.dismiss()
           else if (!root.assist) return
+          else if (up || down) root.assistPick = Presets.previewRow(root.assistPick, down, assistGrid.grid.columns, root.assistWindows.length)
           else if (back) root.assistMove(-1)
           else if (forward) root.assistMove(1)
           else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) root.assistPlace(root.assistPick)
@@ -819,32 +883,46 @@ Item {
           required property int index
           readonly property var zoneBox: root.assist.zones[modelData]
           visible: index > root.assistStep && !!assistView.monitor
-          x: zoneBox[0] - (assistView.monitor ? assistView.monitor.x : 0) + assistView.inset
-          y: zoneBox[1] - (assistView.monitor ? assistView.monitor.y : 0) + assistView.inset
-          width: Math.max(1, zoneBox[2] - assistView.inset * 2)
-          height: Math.max(1, zoneBox[3] - assistView.inset * 2)
+          x: zoneBox[0] - (assistView.monitor ? assistView.monitor.x : 0)
+          y: zoneBox[1] - (assistView.monitor ? assistView.monitor.y : 0)
+          width: Math.max(1, zoneBox[2])
+          height: Math.max(1, zoneBox[3])
           radius: Style.cornerRadius
-          color: Qt.rgba(Commons.Color.menu.background.r, Commons.Color.menu.background.g, Commons.Color.menu.background.b, 0.35)
+          // Dark enough to quiet the windows behind, whatever their colour, with a little of the accent.
+          color: Util.alpha(Qt.tint(Commons.Color.menu.background, Util.alpha(Commons.Color.menu.selectedText, 0.14)), 0.7)
           border.width: Math.max(1, Style.space(2))
-          border.color: Commons.Color.menu.border
-          opacity: 0.8
+          border.color: Util.alpha(Commons.Color.menu.selectedText, 0.45)
         }
       }
 
       BorderSurface {
         id: assistCard
-        visible: !!assistView.box && !!assistView.monitor
-        x: assistView.box && assistView.monitor ? assistView.box[0] - assistView.monitor.x + assistView.inset : 0
-        y: assistView.box && assistView.monitor ? assistView.box[1] - assistView.monitor.y + assistView.inset : 0
-        width: assistView.box ? Math.max(1, assistView.box[2] - assistView.inset * 2) : 1
-        height: assistView.box ? Math.max(1, assistView.box[3] - assistView.inset * 2) : 1
+        visible: !!assistView.area
+        x: assistView.area ? assistView.area[0] - assistView.monitor.x : 0
+        y: assistView.area ? assistView.area[1] - assistView.monitor.y : 0
+        width: assistView.area ? Math.max(1, assistView.area[2]) : 1
+        height: assistView.area ? Math.max(1, assistView.area[3]) : 1
         radius: Style.cornerRadius
-        color: Commons.Color.menu.background
+        // The windows behind show through, to keep in sight what is being arranged.
+        color: Util.alpha(Commons.Color.menu.background, 0.7)
         borderSpec: root.borderSpec
         padding: root.contentMargin
 
         // Clicks between the previews stay here, rather than stopping the choice.
         MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onClicked: {} }
+
+        // The zone being filled, behind the previews, when the card had to be larger than it.
+        Rectangle {
+          visible: !!assistView.area && (assistView.area[2] !== assistView.box[2] || assistView.area[3] !== assistView.box[3])
+          x: visible ? assistView.box[0] - assistView.area[0] : 0
+          y: visible ? assistView.box[1] - assistView.area[1] : 0
+          width: visible ? assistView.box[2] : 1
+          height: visible ? assistView.box[3] : 1
+          radius: Style.cornerRadius
+          color: Util.alpha(Commons.Color.menu.selectedText, 0.14)
+          border.width: Math.max(1, Style.space(2))
+          border.color: Commons.Color.menu.selectedText
+        }
 
         Column {
           id: assistColumn
@@ -863,25 +941,18 @@ Item {
             hint: "Esc"
           }
 
-          // The previews keep the windows' own shape where they can, sized so all fit the zone.
+          // The previews share one shape, near the windows' own, as large as all of them fit the zone.
           Flow {
             id: assistGrid
-            width: parent.width
+            anchors.horizontalCenter: parent.horizontalCenter
+            width: grid.columns * tileWidth + (grid.columns - 1) * spacing
             spacing: Style.spacing.lg
-            readonly property int count: root.assistWindows.length
-            readonly property real aspect: 16 / 10
+            readonly property real pad: Style.space(6)
             readonly property real labelHeight: Style.font.title + Style.spacing.controlPaddingY * 2
-            readonly property real roomHeight: Math.max(1, assistColumn.height - assistHeader.height - assistColumn.spacing)
-            readonly property real tileWidth: {
-              var best = 0
-              for (var columns = 1; columns <= Math.max(1, count); columns++) {
-                var rows = Math.ceil(count / columns)
-                var byWidth = (width - spacing * (columns - 1)) / columns
-                var byHeight = ((roomHeight - spacing * (rows - 1)) / rows - labelHeight - Style.space(12)) * aspect
-                best = Math.max(best, Math.min(byWidth, byHeight))
-              }
-              return Math.max(Style.space(60), Math.min(best, Style.space(420)))
-            }
+            readonly property var grid: Presets.previewGrid(root.assistWindows.length, Presets.previewAspect(root.assistWindows),
+              assistColumn.width, Math.max(1, assistColumn.height - assistHeader.height - assistColumn.spacing),
+              pad * 2, labelHeight + pad * 2, spacing, Style.space(420))
+            readonly property real tileWidth: grid.width + pad * 2
 
             Repeater {
               model: root.assistWindows
@@ -894,19 +965,20 @@ Item {
                 readonly property color tint: selected ? Commons.Color.menu.selectedText : Commons.Color.menu.text
 
                 width: assistGrid.tileWidth
-                height: previewArea.height + assistGrid.labelHeight + Style.space(12)
+                height: assistGrid.grid.height + assistGrid.labelHeight + assistGrid.pad * 2
                 radius: Style.cornerRadius
-                color: selected ? Commons.Color.menu.selectedBackground : "transparent"
+                // Less see-through than the card, so its name reads over any window.
+                color: Util.alpha(selected ? Qt.tint(Commons.Color.menu.background, Commons.Color.menu.selectedBackground) : Commons.Color.menu.background, 0.9)
                 border.width: Math.max(1, Style.space(1))
-                border.color: Commons.Color.menu.border
+                border.color: selected ? Commons.Color.menu.selectedText : Commons.Color.menu.border
 
                 Item {
                   id: previewArea
                   anchors.top: parent.top
-                  anchors.topMargin: Style.space(6)
+                  anchors.topMargin: assistGrid.pad
                   anchors.horizontalCenter: parent.horizontalCenter
-                  width: parent.width - Style.space(12)
-                  height: Math.round(width / assistGrid.aspect)
+                  width: assistGrid.grid.width
+                  height: assistGrid.grid.height
 
                   ScreencopyView {
                     id: preview

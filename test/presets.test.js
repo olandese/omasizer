@@ -75,7 +75,16 @@ assert.deepStrictEqual(plain(ctx.gapSides(null)), [0, 0, 0, 0])
 const g95 = { x: 0, y: 0, width: 7680, height: 2160, scale: 1.6, transform: 0, reserved: [0, 24, 0, 0] }
 assert.deepStrictEqual(plain(ctx.monitorArea(g95)), [0, 24, 4800, 1326])
 assert.deepStrictEqual(plain(ctx.monitorArea({ x: 4800, y: 100, width: 1200, height: 1920, scale: 1, transform: 1, reserved: [0, 0, 0, 0] })), [4800, 100, 1920, 1200])
+// Quickshell's lastIpcObject holds the reserved space in a list that is no JavaScript array.
+assert.deepStrictEqual(plain(ctx.monitorArea({ ...g95, reserved: { 0: 0, 1: 24, 2: 0, 3: 0, length: 4 } })), [0, 24, 4800, 1326])
 assert.strictEqual(ctx.monitorArea({ width: 0, height: 0, scale: 1 }), null)
+// A fullscreen window covers its monitor, unless the scrolling layout has scrolled it aside; not
+// known, it does. A rotated, scaled monitor further along the desktop is measured as it shows.
+const side = { x: 4800, y: 100, width: 2400, height: 3840, scale: 2, transform: 1 }
+const covers = (x, y, fullscreen = 2, size = [1920, 1200]) => ctx.coversMonitor({ fullscreen, at: [x, y], size }, side)
+assert.ok(covers(4800, 100))
+assert.ok(!covers(4800 - 960, 100) && !covers(4800 + 1500, 100) && !covers(0, 100))
+assert.ok(covers(0, 0, 0) && ctx.coversMonitor(null, side) && ctx.coversMonitor({ fullscreen: 2, at: [0, 0], size: [1, 1] }, null))
 assert.strictEqual(ctx.monitorArea(null), null)
 const area = [0, 24, 4800, 1326]
 assert.deepStrictEqual(plain(ctx.zoneFrame(area, [0, 0, 0.5, 1], 5, 2.5)), [5, 29, 2393, 1316])
@@ -200,5 +209,55 @@ assert.deepStrictEqual(plain(ctx.spanZone(quads, 2, 2)), [0, 0.5, 0.5, 0.5])
 assert.strictEqual(ctx.spanZone(quads, 0, 4), null)
 assert.strictEqual(ctx.zoneInside(quads[1], ctx.spanZone(quads, 0, 1)), true)
 assert.strictEqual(ctx.zoneInside(quads[2], ctx.spanZone(quads, 0, 1)), false)
+
+// The chooser's previews: near the shape of the windows, and as large as the zone lets all of them be.
+const nearly = (got, want) => assert.ok(Math.abs(got - want) < 0.01, got + " is not " + want)
+nearly(ctx.previewAspect([{ width: 600, height: 1000 }, { width: 600, height: 1000 }]), 0.6)
+nearly(ctx.previewAspect([{ width: 500, height: 1000 }, { width: 1000, height: 500 }]), 1)
+nearly(ctx.previewAspect([{ width: 100, height: 1000 }]), 0.5)
+nearly(ctx.previewAspect([{ width: 3000, height: 100 }]), 2)
+for (const none of [[], null, [{}], [{ width: 0, height: 5 }]]) nearly(ctx.previewAspect(none), 1.6)
+const grid = (count, aspect, w, h) => plain(ctx.previewGrid(count, aspect, w, h, 12, 40, 10, 420))
+assert.deepStrictEqual(grid(4, 0.55, 480, 880), { columns: 2, width: 217, height: 394 })   // tall windows, tall zone: two by two
+assert.deepStrictEqual(grid(1, 1.6, 1500, 900), { columns: 1, width: 420, height: 262 })    // never longer than 420
+assert.deepStrictEqual(grid(1, 0.5, 1500, 900), { columns: 1, width: 210, height: 420 })    // either way
+assert.strictEqual(grid(4, 1.6, 1500, 400).columns, 4)                                      // a wide zone: one row
+assert.strictEqual(grid(3, 1.6, 350, 900).columns, 1)                                       // wide windows, narrow zone: one column
+for (const [count, aspect, w, h] of [[7, 0.55, 480, 880], [5, 1.6, 700, 380], [9, 1, 340, 880], [2, 2, 1500, 260]]) {
+  const g = grid(count, aspect, w, h), rows = Math.ceil(count / g.columns)
+  assert.ok(g.columns * (g.width + 12) + (g.columns - 1) * 10 <= w && rows * (g.height + 40) + (rows - 1) * 10 <= h, JSON.stringify(g))
+}
+assert.strictEqual(grid(3, 1, 20, 20).width, 1)
+// Many tall windows on a small screen: smaller previews, rather than past its edge.
+{ const g = grid(26, 0.5, 780, 434), rows = Math.ceil(26 / g.columns); assert.ok(g.width > 20 && rows * (g.height + 40) + (rows - 1) * 10 <= 434, JSON.stringify(g)) }
+// The chooser fills its zone while the previews fit there, and grows into the screen, never past it, when not.
+const chooser = (zone, count, aspect) => plain(ctx.chooserBox(zone, [10, 36, 1580, 954], count, aspect, 40, 70, 12, 40, 10, 420, 48, 160))
+assert.deepStrictEqual(chooser([10, 36, 785, 954], 4, 1.6), [10, 36, 785, 954])
+for (const zone of [[10, 950, 1580, 40], [10, 36, 1580, 40], [10, 36, 66, 954], [700, 500, 66, 40]])
+  for (const count of [1, 4, 12, 40]) {
+    const [x, y, w, h] = chooser(zone, count, 1.6), g = grid(count, 1.6, w - 40, h - 70), rows = Math.ceil(count / g.columns)
+    assert.ok(x >= 10 && y >= 36 && x + w <= 1591 && y + h <= 991, JSON.stringify([zone, count, x, y, w, h]))
+    assert.ok(x <= zone[0] && y <= zone[1] && x + w >= zone[0] + zone[2] - 1 && y + h >= zone[1] + zone[3] - 1)
+    assert.ok(g.columns * (g.width + 12) + (g.columns - 1) * 10 <= w - 40 && rows * (g.height + 40) + (rows - 1) * 10 <= h - 70, JSON.stringify([zone, count, g]))
+  }
+assert.deepStrictEqual(plain(ctx.chooserBox([0, 0, 50, 40], null, 4, 1.6, 40, 70, 12, 40, 10, 420, 48, 160)), [0, 0, 50, 40])
+// Up and Down go by row, in the same column, and round past the ends.
+const rowMoves = (columns, count, down) => [...Array(count).keys()].map(i => ctx.previewRow(i, down, columns, count))
+assert.deepStrictEqual(rowMoves(2, 4, true), [2, 3, 0, 1])
+assert.deepStrictEqual(rowMoves(2, 4, false), [2, 3, 0, 1])
+assert.deepStrictEqual(rowMoves(3, 5, true), [3, 4, 4, 0, 1])     // a shorter last row: its last one
+assert.deepStrictEqual(rowMoves(3, 5, false), [3, 4, 4, 0, 1])
+assert.deepStrictEqual(rowMoves(1, 3, true), [1, 2, 0])           // one column: one by one
+assert.deepStrictEqual(rowMoves(1, 3, false), [2, 0, 1])
+assert.deepStrictEqual(rowMoves(3, 3, true), [0, 1, 2])           // one row: stays
+assert.strictEqual(ctx.previewRow(0, true, 2, 0), 0)
+
+// The focused window counts only on the workspace shown; its address may come with or without 0x.
+const shownWorkspace = {}
+assert.strictEqual(ctx.focusedAddress({ address: "5a0", workspace: shownWorkspace }, shownWorkspace), "0x5a0")
+assert.strictEqual(ctx.focusedAddress({ address: "0x5a0", workspace: shownWorkspace }, shownWorkspace), "0x5a0")
+assert.strictEqual(ctx.focusedAddress({ address: "5a0", workspace: {} }, shownWorkspace), "")
+assert.strictEqual(ctx.focusedAddress({ address: "5a0", workspace: null }, null), "")
+assert.strictEqual(ctx.focusedAddress(null, shownWorkspace), "")
 
 console.log("ok")

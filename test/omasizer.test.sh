@@ -11,15 +11,28 @@ cat >"$tmp/hyprctl" <<'STUB'
 #!/bin/bash
 case "$1 $2" in
 "activewindow -j") echo '{"address":"0xabc","stableId":"'"${SID:-18000012}"'","floating":true,"fullscreen":'"${FS:-0}"',"monitor":0,"workspace":{"id":1},"at":['"${AT:-300,200}"'],"size":['"${SIZE:-800,600}"'],"tags":["omarchy-floating-workspace","terminal*"]}' ;;
-"clients -j") [[ -n ${CLIENTS:-} ]] && echo "$CLIENTS" || echo '[{"address":"0xdef","stableId":"18000020","floating":false,"fullscreen":0,"monitor":0,"workspace":{"id":1},"at":[5,5],"size":[800,600],"tags":[]}]' ;;
-"workspaces -j") echo "${WORKSPACES:-[]}" ;;
+# A window sent to a workspace since the log was last emptied is there, unless STUCK is set.
+# The window at FLOATS floats until it is tiled.
+"clients -j") [[ -z ${FLOATS:-} ]] || grep -q "$FLOATS\", action = \"disable\"" "$LOG" || { jq -c --arg a "$FLOATS" 'map(if .address == $a then .floating = true else . end)' <<<"$CLIENTS"; exit; }; [[ -z ${FAILONCE:-} ]] || { echo >>"$FAILONCE"; [[ $(wc -l <"$FAILONCE") != 2 ]] || exit "${FAILAS:-1}"; }; [[ -z ${NOCLIENTS:-} ]] || ! grep -q "workspace = " "$LOG" || exit 1; { [[ -n ${CLIENTS:-} ]] && echo "$CLIENTS" || echo '[{"address":"0xdef","stableId":"18000020","floating":false,"fullscreen":0,"monitor":0,"workspace":{"id":1},"at":[5,5],"size":[800,600],"tags":[]}]'; } | jq -c --arg closed "$([[ -s $LOG ]] && echo "${CLOSED:-}")" 'map(select(.address != $closed))' | jq -c --argjson monitors "$([[ -n ${MOVED:-} ]] && cat "$MOVED" || echo "${MONITORS:-[]}")" \
+  --argjson workspaces "${WORKSPACES:-[]}" \
+  --arg screens "$(sed -nE 's/^hl.dsp.workspace.move\(\{ workspace = "([0-9]+)", monitor = "([^"]+)".*/\1 \2/p' "$LOG" 2>/dev/null)" \
+  --arg moves "$([[ -n ${STUCK:-} ]] || sed -nE 's/^hl.dsp.window.move\(\{ window = "address:(0x[0-9a-f]+)", workspace = "([0-9]+)".*/\1 \2/p' "$LOG" 2>/dev/null)" '
+  # The screen of each workspace: as told, or as it was moved since.
+  (($workspaces | map({ key: (.id | tostring), value: .monitor }) | from_entries)
+    + ([$screens | splits("\n") | select(. != "") | split(" ") | { key: .[0], value: .[1] }] | from_entries)) as $on
+  | reduce ($moves | splits("\n") | select(. != "") | split(" ")) as [$a, $ws] (.; map(if .address != $a then . else
+    .workspace = { id: ($ws | tonumber), name: $ws } | .monitor = (first($monitors[] | select(.activeWorkspace.id == ($ws | tonumber) or .name == $on[$ws]) | .id) // .monitor) end))' ;;
+"workspaces -j") [[ -z ${NOWS:-} ]] || exit 1; echo "${WORKSPACES:-[]}" ;;
+"getoption scrolling:fullscreen_on_one_column") echo "${FILLS:-{\"bool\":true\}}" ;;
 "getoption scrolling:direction") echo '{"str":"right"}' ;;
-"monitors -j") echo '[{"id":0,"x":0,"y":0,"width":3200,"height":2000,"scale":1.6666666,"transform":0,"reserved":[0,26,0,0]}]' ;;
+"monitors -j") [[ -z ${NOMONITORS:-} ]] || ! grep -q "workspace = " "$LOG" || exit 1; [[ -n ${MONITORS:-} ]] && echo "$MONITORS" || echo '[{"id":0,"x":0,"y":0,"width":3200,"height":2000,"scale":1.6666666,"transform":0,"reserved":[0,26,0,0]}]' ;;
 "getoption general:gaps_out") echo '{"css":"10 10 10 10"}' ;;
 "getoption general:gaps_in") echo '{"css":"5 5 5 5"}' ;;
 "getoption general:border_size") echo '{"int":2}' ;;
 "getoption plugin:hyprbars:bar_height") echo '{"int":30}' ;;
 dispatch*) [[ $2 == hl.* ]] && echo "$2" >>"$LOG" ;;
+# Lua run in one go: each line of it that dispatches. The lot, on one line, goes to $LOG.eval.
+"eval "*) [[ -z ${NOEVAL:-} ]] || exit 7; sed -nE 's/^hl\.dispatch\((.*)\)$/\1/p' <<<"$2" >>"$LOG"; tr '\n' ' ' <<<"$2" >>"$LOG.eval"; echo >>"$LOG.eval" ;;
 esac
 STUB
 chmod +x "$tmp/hyprctl"
@@ -224,12 +237,14 @@ expect_moved() {
 }
 # A floating window with a titlebar: address, x, y, width, height, its workspace (1 unless
 # given), and "floated" for a window Omarchy's floating mode floated.
+# The focused window, 0xabc, has the stableId activewindow gives it.
+sid() { [[ $1 == 0xabc ]] && echo 18000012 || echo "sid$1"; }
 win() {
-  printf '{"address":"%s","stableId":"sid%s","floating":true,"fullscreen":0,"mapped":true,"hidden":false,"pinned":false,"monitor":0,"workspace":{"id":%s},"at":[%s,%s],"size":[%s,%s],"tags":["omarchy-floating-workspace"%s]}' \
-    "$1" "$1" "${6:-1}" "$2" "$3" "$4" "$5" "$([[ ${7:-} == floated ]] && echo ',"omarchy-mode-floated"')"
+  printf '{"address":"%s","stableId":"%s","floating":true,"fullscreen":0,"mapped":true,"hidden":false,"pinned":false,"monitor":0,"workspace":{"id":%s},"at":[%s,%s],"size":[%s,%s],"tags":["omarchy-floating-workspace"%s]}' \
+    "$1" "$(sid "$1")" "${6:-1}" "$2" "$3" "$4" "$5" "$([[ ${7:-} == floated ]] && echo ',"omarchy-mode-floated"')"
 }
 # What OmaSizer remembers for a window: placed in zone $3 of layout $2.
-note() { printf '"%s":{"zones":%s,"span":[%s,%s],"stableId":"sid%s"}' "$1" "$2" "$3" "$3" "$1"; }
+note() { printf '"%s":{"zones":%s,"span":[%s,%s],"stableId":"%s"}' "$1" "$2" "$3" "$3" "$(sid "$1")"; }
 reflow_on() { echo '{"plugins":[{"id":"omasizer","reflow":true}]}' >"$tmp/omarchy/shell.json"; }
 rm -f "$tmp/omasizer-layouts.json" "$tmp/omasizer-restore.json"
 
@@ -366,6 +381,7 @@ overflow minimize
 got=$(AT=12,68 SIZE=624,1120 plan --assist crowded --layout "$halves" --span 0 0)
 [[ $(jq -c '[.monitor, .window, .free, .zones, [.windows[].address]]' <<<"$got") == '["","0xabc",[1],[[10,36,945,1154],[965,36,945,1154]],["0x123","0xdef"]]' ]] \
   || { echo "assist plan: $got" >&2; exit 1; }
+[[ $(jq -c '[.windows[] | [.width, .height]]' <<<"$got") == '[[624,1120],[619,1120]]' ]] || { echo "assist sizes: $got" >&2; exit 1; }
 [[ $(moved_log) == $'0xabc resize 941,1120\n0xabc move 12,68\n0xabc raise' ]] || { echo "assist moved: $(moved_log)" >&2; exit 1; }
 # Two windows into thirds leave room for both: crowded doesn't ask, and reflow does what it
 # always does (here off, so nothing else moves); "always" asks.
@@ -393,6 +409,15 @@ export CLIENTS="[$(win 0xabc 12 68 941 538),$(win 0xdef 967 68 941 1120),$(win 0
 echo '{"0xdef":{"zones":'"$quads"',"span":[1,3],"stableId":"sid0xdef"}}' >"$tmp/omasizer-layouts.json"
 got=$(AT=12,68 SIZE=941,538 plan --assist crowded --layout "$quads" --span 0 0)
 [[ $(jq -c '[.free, [.windows[] | [.address, .zone]]]' <<<"$got") == '[[1,2,3],[["0xdef",1],["0x123",null],["0x456",null]]]' ]] || { echo "span crowded plan: $got" >&2; exit 1; }
+# A window that closes while the choice is made ready isn't offered; with none left, nothing is asked.
+export CLIENTS="[$(win 0xabc 12 68 941 1120),$(win 0xdef 967 68 941 1120),$(win 0x123 300 300 500 400 1 floated)]"
+got=$(AT=12,68 SIZE=941,1120 CLOSED=0x123 plan --assist always --layout "$halves" --span 0 0)
+[[ $(jq -c '[.windows[].address]' <<<"$got") == '["0xdef"]' ]] || { echo "a closed window offered: $got" >&2; exit 1; }
+export CLIENTS="[$(win 0xabc 12 68 941 1120),$(win 0x123 300 300 500 400 1 floated)]"
+[[ -z $(AT=12,68 SIZE=941,1120 CLOSED=0x123 plan --assist always --layout "$halves" --span 0 0) ]] || { echo "asked with every window closed" >&2; exit 1; }
+# Nor when the window placed has closed, and its address gone to another.
+export CLIENTS="$(jq -c '.[0].stableId = "18000099"' <<<"[$(win 0xabc 12 68 941 1120),$(win 0x123 300 300 500 400 1 floated)]")"
+[[ -z $(AT=12,68 SIZE=941,1120 plan --assist always --layout "$halves" --span 0 0) ]] || { echo "asked around a closed window" >&2; exit 1; }
 # Once chosen (--chosen), only the chosen window keeps the zone: the one that was there and
 # wasn't chosen goes where the overflow setting says, like any other left over.
 export CLIENTS="[$(win 0xabc 12 68 941 1120),$(win 0xdef 967 68 941 1120),$(win 0x123 967 68 941 1120 1 floated)]"
@@ -400,6 +425,40 @@ echo '{"0xabc":{"zones":'"$halves"',"span":[0,0],"stableId":"18000012"},'"$(note
 echo '{"plugins":[{"id":"omasizer","overflow":"minimize"}]}' >"$tmp/omarchy/shell.json"
 AT=12,68 SIZE=941,1120 expect_moved $'0xdef minimize\n0xabc resize 941,1120\n0xabc move 12,68\n0xabc raise' --reflow --chosen '["0x123"]' --layout "$halves" --span 0 0
 rm "$tmp/omarchy/shell.json"
+# A chosen window too big for its zone keeps it all the same.
+echo '{"0xabc":{"zones":'"$halves"',"span":[0,0],"stableId":"18000012"},'"$(note 0xdef "$halves" 1),$(note 0x123 "$halves" 1)}" >"$tmp/omasizer-layouts.json"
+echo '{"plugins":[{"id":"omasizer","overflow":"minimize"}]}' >"$tmp/omarchy/shell.json"
+CLIENTS="[$(win 0xabc 12 68 941 1120),$(win 0xdef 967 68 941 1120),$(win 0x123 967 68 980 1120 1 floated)]" AT=12,68 SIZE=941,1120 \
+  expect_moved $'0xdef minimize\n0xabc resize 941,1120\n0xabc move 12,68\n0xabc raise' --reflow --chosen '["0x123"]' --layout "$halves" --span 0 0
+# Also one the floating mode didn't float.
+echo '{"0xabc":{"zones":'"$halves"',"span":[0,0],"stableId":"18000012"},'"$(note 0xdef "$halves" 1),$(note 0x123 "$halves" 1)}" >"$tmp/omasizer-layouts.json"
+CLIENTS="[$(win 0xabc 12 68 941 1120),$(win 0xdef 967 68 941 1120),$(win 0x123 967 68 980 1120)]" AT=12,68 SIZE=941,1120 \
+  expect_moved $'0xdef minimize\n0xabc resize 941,1120\n0xabc move 12,68\n0xabc raise' --reflow --chosen '["0x123"]' --layout "$halves" --span 0 0
+# Also one that was offered for sitting in a zone, though OmaSizer never placed it.
+echo '{"0xabc":{"zones":'"$halves"',"span":[0,0],"stableId":"18000012"},'"$(note 0x123 "$halves" 1)}" >"$tmp/omasizer-layouts.json"
+echo '{"plugins":[{"id":"omasizer","overflow":"minimize"}]}' >"$tmp/omarchy/shell.json"
+AT=12,68 SIZE=941,1120 expect_moved $'0xdef minimize\n0xabc resize 941,1120\n0xabc move 12,68\n0xabc raise' --reflow --chosen '["0x123"]' --layout "$halves" --span 0 0
+rm "$tmp/omarchy/shell.json"
+# One that opened while the user chose wasn't offered, and is left be.
+echo '{"0xabc":{"zones":'"$halves"',"span":[0,0],"stableId":"18000012"},'"$(note 0xdef "$halves" 1),$(note 0x123 "$halves" 1)}" >"$tmp/omasizer-layouts.json"
+echo '{"plugins":[{"id":"omasizer","overflow":"minimize"}]}' >"$tmp/omarchy/shell.json"
+CLIENTS="[$(win 0xabc 12 68 941 1120),$(win 0xdef 967 68 941 1120),$(win 0x123 967 68 941 1120),$(win 0x777 300 300 500 400 1 floated)]" AT=12,68 SIZE=941,1120 \
+  expect_moved $'0xdef minimize\n0xabc resize 941,1120\n0xabc move 12,68\n0xabc raise' --reflow --chosen '["0x123"]' --offered '[["0x123","sid0x123"],["0xdef","sid0xdef"]]' --layout "$halves" --span 0 0
+# Nor one that got the address of a window that closed meanwhile.
+CLIENTS="[$(win 0xabc 12 68 941 1120),$(win 0xdef 967 68 941 1120),$(win 0x123 967 68 941 1120)]" AT=12,68 SIZE=941,1120 \
+  expect_moved $'0xabc resize 941,1120\n0xabc move 12,68\n0xabc raise' --reflow --chosen '["0x123"]' --offered '[["0x123","sid0x123"],["0xdef","1800beef"]]' --layout "$halves" --span 0 0
+rm "$tmp/omarchy/shell.json"
+# On a named workspace, which the dock takes no window from, one left over is stacked instead.
+echo '{"0xabc":{"zones":'"$halves"',"span":[0,0],"stableId":"18000012"},'"$(note 0xdef "$halves" 1),$(note 0x123 "$halves" 1)}" >"$tmp/omasizer-layouts.json"
+echo '{"plugins":[{"id":"omasizer","overflow":"minimize"}]}' >"$tmp/omarchy/shell.json"
+named=$(jq -c 'map(.workspace = { id: -1337, name: "mail" })' <<<"[$(win 0xabc 12 68 941 1120),$(win 0xdef 300 300 500 400 1 floated),$(win 0x123 967 68 941 1120)]")
+got=$(CLIENTS=$named moved --reflow --chosen '["0x123"]' --offered '[["0x123","sid0x123"],["0xdef","sid0xdef"]]' --layout "$halves" --span 0 0 0xabc)
+[[ $got != *minimize* && $got == *'0xdef resize 941,1120'* ]] || { echo "left over on a named workspace: $got" >&2; exit 1; }
+rm "$tmp/omarchy/shell.json"
+# Nor does the placed window, moved to another zone meanwhile, swap with one that wasn't offered.
+echo '{"0xabc":{"zones":'"$halves"',"span":[0,0],"stableId":"18000012"},'"$(note 0x777 "$halves" 0)}" >"$tmp/omasizer-layouts.json"
+CLIENTS="[$(win 0xabc 967 68 941 1120),$(win 0x777 12 68 941 1120)]" AT=967,68 SIZE=941,1120 \
+  expect_moved $'0xabc resize 941,1120\n0xabc move 12,68\n0xabc raise' --reflow --chosen '["0x123"]' --offered '[["0x123","sid0x123"]]' --layout "$halves" --span 0 0
 # Nothing could follow, or no zone is free: nothing to ask.
 export CLIENTS="[$(win 0xabc 12 68 941 1120)]"
 [[ -z $(AT=12,68 SIZE=941,1120 plan --assist always --layout "$thirds" --span 0 0) ]] || { echo "asked with no window to choose" >&2; exit 1; }
@@ -436,10 +495,129 @@ got=$(AT=12,68 SIZE=941,1120 plan --assist crowded --minimized --layout "$thirds
 # A minimized window chosen for a zone comes back to the workspace it was minimized from first.
 expect_moved $'0x555 resize 941,1120\n0x555 move 967,68\n0x555 raise' --alone --layout "$halves" --span 1 1 0x555
 [[ $(head -1 "$LOG") == 'hl.dsp.window.move({ window = "address:0x555", workspace = "1", follow = false })' ]] || { echo "not brought back: $(head -1 "$LOG")" >&2; exit 1; }
+# Its note holds where it was, for Restore, and its layout is remembered; also over a note made before.
+minimized_notes() { jq -c '."0x555" | [.box, .placed]' "$tmp/omasizer-restore.json"; jq -c '."0x555".span' "$tmp/omasizer-layouts.json"; }
+rm -f "$tmp/omasizer-restore.json" "$tmp/omasizer-layouts.json"
+run --alone --layout "$halves" --span 1 1 0x555 >/dev/null
+[[ $(minimized_notes) == $'[[300,300,500,400],[300,300,500,400]]\n[1,1]' ]] || { echo "minimized notes: $(minimized_notes)" >&2; exit 1; }
+rm -f "$tmp/omasizer-layouts.json"
+run --alone --layout "$halves" --span 1 1 0x555 >/dev/null
+[[ $(minimized_notes) == $'[[300,300,500,400],[300,300,500,400]]\n[1,1]' ]] || { echo "minimized notes, noted before: $(minimized_notes)" >&2; exit 1; }
+# --monitor: dropped on another screen's snap bar, the window goes to the workspace shown there first;
+# on its own screen, it stays.
+export MONITORS='[{"id":0,"name":"DP-1","x":0,"y":0,"width":3200,"height":2000,"scale":1.6666666,"transform":0,"reserved":[0,26,0,0],"activeWorkspace":{"id":1}},{"id":1,"name":"DP-2","x":1920,"y":0,"width":1920,"height":1080,"scale":1,"transform":0,"reserved":[0,26,0,0],"activeWorkspace":{"id":4}}]'
+sent() { "$root/bin/omasizer" "$@" >/dev/null; grep -c 'workspace = "4"' "$LOG" || true; }
+: >"$LOG"; [[ $(sent --from 12,68,941,538 --monitor DP-2 --layout "$halves" --span 0 0 0xdef) == 1 ]] || { echo "not sent to the other screen" >&2; exit 1; }
+[[ $(jq -c '."0xdef".box' "$tmp/omasizer-restore.json") == '[12,68,941,538]' ]] || { echo "sent to the other screen, noted $(jq -c '."0xdef".box' "$tmp/omasizer-restore.json")" >&2; exit 1; }
+: >"$LOG"; [[ $(sent --monitor DP-1 --layout "$halves" --span 0 0 0xdef) == 0 ]] || { echo "sent off its own screen" >&2; exit 1; }
+# A screen that isn't there, or shows a named workspace, changes nothing: it is not placed on its own instead.
+: >"$LOG"; "$root/bin/omasizer" --monitor DP-9 --layout "$halves" --span 0 0 0xdef >/dev/null 2>&1 && { echo "a missing screen was a success" >&2; exit 1; }
+MONITORS="$(jq -c '.[1].activeWorkspace.id = -1337' <<<"$MONITORS")" "$root/bin/omasizer" --monitor DP-2 --layout "$halves" --span 0 0 0xdef >/dev/null 2>&1 && { echo "a named workspace was a success" >&2; exit 1; }
+[[ ! -s $LOG ]] || { echo "placed off the screen asked for: $(cat "$LOG")" >&2; exit 1; }
+# Restored, a window goes back to the screen its old place is on; on that screen already, it stays on its workspace.
+restored() { "$root/bin/omasizer" --restore 0xdef; grep -c 'workspace = "'"$1"'"' "$LOG" || true; }
+saved_clients=$CLIENTS
+export CLIENTS="[$(win 0xdef 2000 300 500 400 | jq -c '.monitor = 1 | .workspace.id = 4')]"
+back() { echo '{"0xdef":{"box":['"$1"',500,400],"floating":true,"fullscreen":0,"stableId":"'"$(jq -r '.[0].stableId' <<<"$CLIENTS")"'","placed":[2000,300,500,400]}}' >"$tmp/omasizer-restore.json"; }
+back 100,100; : >"$LOG"; [[ $(restored 1) == 1 ]] || { echo "not restored to its old screen" >&2; exit 1; }
+back 2500,100; : >"$LOG"; [[ $(restored '[0-9]*') == 0 ]] || { echo "restored off its own screen" >&2; exit 1; }
+# With its workspace noted, it goes back to that one, though the screen shows another now; one Hyprland
+# dropped meanwhile comes back on the window's screen, so it is sent to its own. One that is on another
+# screen by now is not followed there.
+back_ws() { back 100,100; jq -c '."0xdef".workspace = 7' "$tmp/omasizer-restore.json" >"$tmp/n" && mv "$tmp/n" "$tmp/omasizer-restore.json"; : >"$LOG"; "$root/bin/omasizer" --restore 0xdef; sed -nE 's/.*workspace = ("[0-9]+").*(follow|monitor) = ("?[A-Za-z0-9-]+"?).*/\1 \3/p' "$LOG"; }
+got=$(WORKSPACES='[{"id":7,"monitor":"DP-1"}]' back_ws); [[ $got == '"7" false' ]] || { echo "not restored to its workspace: $got" >&2; exit 1; }
+got=$(back_ws); [[ $got == $'"7" false\n"7" "DP-1"' ]] || { echo "a dropped workspace not remade on its screen: $got" >&2; exit 1; }
+got=$(WORKSPACES='[{"id":7,"monitor":"DP-2"}]' back_ws); [[ $got == '"1" false' ]] || { echo "restored to a workspace on another screen: $got" >&2; exit 1; }
+# A window that doesn't arrive is left alone, and keeps its note.
+got=$(STUCK=1 back_ws 2>/dev/null) || true
+[[ $(grep -c 'resize\|x = ' "$LOG") == 0 && $(jq -c '."0xdef".box' "$tmp/omasizer-restore.json") == '[100,100,500,400]' ]] || { echo "restored on the wrong screen: $(cat "$LOG")" >&2; exit 1; }
+: >"$LOG"; STUCK=1 "$root/bin/omasizer" --monitor DP-1 --layout "$halves" --span 0 0 0xdef >/dev/null 2>&1 && { echo "a window that never arrived was a success" >&2; exit 1; }
+[[ $(grep -c 'resize\|x = ' "$LOG") == 0 ]] || { echo "placed on the wrong screen: $(cat "$LOG")" >&2; exit 1; }
+# Arrived, it takes the zone of that screen, and its note has the workspace it left, or the one --from gives.
+rm -f "$tmp/omasizer-restore.json"; : >"$LOG"; "$root/bin/omasizer" --monitor DP-1 --layout "$halves" --span 0 0 0xdef >/dev/null
+grep -q 'x = 12, y = 68' "$LOG" || { echo "not placed on the other screen: $(cat "$LOG")" >&2; exit 1; }
+[[ $(jq -c '."0xdef" | [.box, .workspace]' "$tmp/omasizer-restore.json") == '[[2000,300,500,400],4]' ]] || { echo "origin: $(cat "$tmp/omasizer-restore.json")" >&2; exit 1; }
+rm -f "$tmp/omasizer-restore.json"; : >"$LOG"; "$root/bin/omasizer" --from 2100,300,500,400,9 --monitor DP-1 --layout "$halves" --span 0 0 0xdef >/dev/null
+[[ $(jq -c '."0xdef" | [.box, .workspace]' "$tmp/omasizer-restore.json") == '[[2100,300,500,400],9]' ]] || { echo "dragged origin: $(cat "$tmp/omasizer-restore.json")" >&2; exit 1; }
+"$root/bin/omasizer" --from 2100,300,500,400,-1337 --layout "$halves" --span 0 0 0xdef >/dev/null || { echo "a named workspace refused" >&2; exit 1; }
+# A tiled one is noted where it sat in the tiling it left, not in the one it arrives in.
+saved=$CLIENTS; export CLIENTS="$(jq -c '.[0].floating = false' <<<"$CLIENTS")"
+rm -f "$tmp/omasizer-restore.json"; : >"$LOG"; WORKSPACES='[{"id":4,"tiledLayout":"dwindle"},{"id":1,"tiledLayout":"dwindle"}]' "$root/bin/omasizer" --monitor DP-1 --layout "$halves" --span 0 0 0xdef >/dev/null
+[[ $(jq -c '."0xdef".tiled | [.workspace, .box]' "$tmp/omasizer-restore.json") == '[4,[2000,300,500,400]]' ]] || { echo "tiled origin: $(cat "$tmp/omasizer-restore.json")" >&2; exit 1; }
+# If that can't be read there, its screen and workspace are still the ones it left.
+for as in 1 0; do
+  rm -f "$tmp/omasizer-restore.json" "$tmp/asked"; : >"$LOG"; FAILAS=$as FAILONCE="$tmp/asked" "$root/bin/omasizer" --monitor DP-1 --layout "$halves" --span 0 0 0xdef >/dev/null
+  [[ $(jq -c '."0xdef" | [.workspace, .tiled.workspace, .tiled.monitor]' "$tmp/omasizer-restore.json") == '[4,4,"DP-2"]' ]] || { echo "tiled origin unread ($as): $(cat "$tmp/omasizer-restore.json")" >&2; exit 1; }
+done
+# --expect: only the same window on the same workspace is moved.
+export CLIENTS="$(jq -c '.[0].stableId = "18000020"' <<<"$saved")"
+kept() { : >"$LOG"; "$root/bin/omasizer" --expect "$1" --alone --layout "$halves" --span 1 1 0xdef >/dev/null 2>&1 || true; grep -c . "$LOG" || true; }
+[[ $(kept 18000020,4) != 0 ]] || { echo "the expected window was left alone" >&2; exit 1; }
+[[ $(kept 18000021,4) == 0 && $(kept 18000020,1) == 0 ]] || { echo "another window was moved: $(cat "$LOG")" >&2; exit 1; }
+export CLIENTS="[$(parked 0xdef 4 | jq -c '.stableId = "18000020"')]"
+[[ $(kept 18000020,4) != 0 && $(kept 18000020,1) == 0 ]] || { echo "a minimized window's workspace was misread" >&2; exit 1; }
+# Minimized while the user chose, the placed window is not where it was: the last reflow leaves all be.
+: >"$LOG"; "$root/bin/omasizer" --expect 18000020,4 --reflow --layout "$halves" --span 0 0 0xdef >/dev/null 2>&1 && { echo "reflowed around a minimized window" >&2; exit 1; }
+[[ ! -s $LOG ]] || { echo "reflowed the dock: $(cat "$LOG")" >&2; exit 1; }
+# Named workspaces have negative ids: a choice offered on one can be made.
+export CLIENTS="$(jq -c '.[0].stableId = "18000020" | .[0].workspace = { id: -1337, name: "mail" }' <<<"$saved")"
+[[ $(kept 18000020,-1337) != 0 && $(kept 18000020,-1338) == 0 ]] || { echo "a named workspace was misread" >&2; exit 1; }
+# A scrolling column can lie past its screen's edge, over the next one: placed on its own screen, it
+# is restored there, not sent to the one its box is over.
+export CLIENTS="$(jq -c '.[0] |= (.floating = false | .monitor = 0 | .workspace.id = 1)' <<<"$saved")"
+rm -f "$tmp/omasizer-restore.json"; : >"$LOG"
+WORKSPACES='[{"id":1,"monitor":"DP-1","tiledLayout":"scrolling"},{"id":4,"monitor":"DP-2","tiledLayout":"scrolling"}]' "$root/bin/omasizer" --layout "$halves" --span 0 0 0xdef >/dev/null
+export CLIENTS="$(jq -c '.[0].floating = true' <<<"$CLIENTS")"
+WORKSPACES='[{"id":1,"monitor":"DP-1","tiledLayout":"scrolling"},{"id":4,"monitor":"DP-2","tiledLayout":"scrolling"}]' "$root/bin/omasizer" --restore 0xdef >/dev/null
+grep -q 'float.*disable' "$LOG" && ! grep -q 'workspace = ' "$LOG" || { echo "a scrolling window left its screen: $(cat "$LOG")" >&2; exit 1; }
+# Also on a named workspace.
+export CLIENTS="$(jq -c '.[0] |= (.floating = false | .monitor = 0 | .workspace = { id: -1337, name: "mail" })' <<<"$saved")"
+rm -f "$tmp/omasizer-restore.json"; "$root/bin/omasizer" --layout "$halves" --span 0 0 0xdef >/dev/null
+export CLIENTS="$(jq -c '.[0].floating = true' <<<"$CLIENTS")"
+: >"$LOG"; "$root/bin/omasizer" --restore 0xdef >/dev/null
+grep -q 'float.*disable' "$LOG" && ! grep -q 'workspace = ' "$LOG" || { echo "a named workspace's window left its screen: $(cat "$LOG")" >&2; exit 1; }
+# From another screen, with its own still showing the named workspace, it can't go back: it stays, with its note.
+export CLIENTS="$(jq -c '.[0] |= (.monitor = 1 | .workspace = { id: 4, name: "4" })' <<<"$CLIENTS")"
+echo '{"0xdef":{"box":[2050,50,900,1100],"workspace":-1337,"floating":false,"fullscreen":0,"stableId":"sid0xdef","placed":[1,1,1,1],"tiled":{"layout":null,"workspace":-1337,"monitor":"DP-1"}}}' >"$tmp/omasizer-restore.json"
+: >"$LOG"; MONITORS="$(jq -c '.[0].activeWorkspace.id = -1337' <<<"$MONITORS")" "$root/bin/omasizer" --restore 0xdef >/dev/null 2>&1 && { echo "restored to a named workspace" >&2; exit 1; }
+[[ ! -s $LOG && $(jq -c '."0xdef".tiled.monitor' "$tmp/omasizer-restore.json") == '"DP-1"' ]] || { echo "restored on the wrong screen: $(cat "$LOG" "$tmp/omasizer-restore.json")" >&2; exit 1; }
+# Its screen gone and another in its place, it is tiled where it is.
+gone() { echo '{"0xdef":{"box":[100,50,900,1100],"workspace":7,"floating":false,"fullscreen":0,"stableId":"sid0xdef","placed":[1,1,1,1],"tiled":{"layout":"scrolling","workspace":7,"monitor":"'"$1"'"}}}' >"$tmp/omasizer-restore.json"; }
+gone DP-9; : >"$LOG"; "$root/bin/omasizer" --restore 0xdef >/dev/null
+grep -q 'float.*disable' "$LOG" && ! grep -q 'workspace = ' "$LOG" || { echo "restored to a screen in the place of its own: $(cat "$LOG")" >&2; exit 1; }
+# Hyprland not saying which workspaces there are, it stays as it is, with its note.
+gone DP-1; : >"$LOG"; NOWS=1 "$root/bin/omasizer" --restore 0xdef >/dev/null 2>&1 && { echo "restored without an answer" >&2; exit 1; }
+[[ ! -s $LOG && $(jq -c 'keys' "$tmp/omasizer-restore.json") == '["0xdef"]' ]] || { echo "restored blind: $(cat "$LOG")" >&2; exit 1; }
+# Its workspace moved to another screen on the way, it isn't tiled there, and keeps its note.
+gone DP-1; : >"$LOG"; echo "$MONITORS" | jq -c '.[0].activeWorkspace.id = 5' >"$tmp/moved"
+MOVED="$tmp/moved" WORKSPACES='[{"id":7,"monitor":"DP-3"}]' "$root/bin/omasizer" --restore 0xdef >/dev/null 2>&1 && { echo "a restore on another screen was a success" >&2; exit 1; }
+! grep -q 'float' "$LOG" && [[ $(jq -c 'keys' "$tmp/omasizer-restore.json") == '["0xdef"]' ]] || { echo "restored on another screen: $(cat "$LOG")" >&2; exit 1; }
+# Maximized, it leaves that before it changes screens, and its note says it was maximized.
+export CLIENTS="$(jq -c '.[0].fullscreen = 1' <<<"$saved")"
+rm -f "$tmp/omasizer-restore.json"; : >"$LOG"; "$root/bin/omasizer" --monitor DP-1 --layout "$halves" --span 0 0 0xdef >/dev/null
+[[ $(head -2 "$LOG" | grep -oE 'unset|workspace = "1"' | xargs) == 'unset workspace = 1' && $(jq -c '."0xdef" | [.fullscreen, .box, .workspace]' "$tmp/omasizer-restore.json") == '[1,[2000,300,500,400],4]' ]] \
+  || { echo "maximized origin: $(cat "$LOG" "$tmp/omasizer-restore.json")" >&2; exit 1; }
+# When it doesn't get there, it is maximized again where it is.
+: >"$LOG"; STUCK=1 "$root/bin/omasizer" --monitor DP-1 --layout "$halves" --span 0 0 0xdef >/dev/null 2>&1 && { echo "a stuck maximized window was a success" >&2; exit 1; }
+[[ $(tail -1 "$LOG") == *'mode = "maximized", action = "set"'* ]] || { echo "not maximized again: $(cat "$LOG")" >&2; exit 1; }
+# Nor when Hyprland doesn't say where it is.
+: >"$LOG"; NOCLIENTS=1 "$root/bin/omasizer" --monitor DP-1 --layout "$halves" --span 0 0 0xdef >/dev/null 2>&1 && { echo "a lost window was a success" >&2; exit 1; }
+[[ $(tail -1 "$LOG") == *'mode = "maximized", action = "set"'* ]] || { echo "not maximized again unseen: $(cat "$LOG")" >&2; exit 1; }
+# Nor when it doesn't say which screens there are, once the window is there.
+: >"$LOG"; NOMONITORS=1 "$root/bin/omasizer" --monitor DP-1 --layout "$halves" --span 0 0 0xdef >/dev/null 2>&1 && { echo "an unknown screen was a success" >&2; exit 1; }
+[[ $(tail -1 "$LOG") == *'mode = "maximized", action = "set"'* ]] || { echo "not maximized again without screens: $(cat "$LOG")" >&2; exit 1; }
+# Nor when the workspace has moved to another screen meanwhile.
+cat >"$tmp/moved" <<<"$(jq -c '.[0] |= (.activeWorkspace.id = 5)' <<<"$MONITORS")"
+: >"$LOG"; MOVED="$tmp/moved" "$root/bin/omasizer" --monitor DP-1 --layout "$halves" --span 0 0 0xdef >/dev/null 2>&1 && { echo "a workspace on another screen was a success" >&2; exit 1; }
+[[ $(tail -1 "$LOG") == *'mode = "maximized", action = "set"'* ]] || { echo "not maximized again off its screen: $(cat "$LOG")" >&2; exit 1; }
+CLIENTS=$saved_clients
+"$root/bin/omasizer" --monitor 'DP 1' --layout "$halves" --span 0 0 >/dev/null 2>&1 && { echo "a bad screen name was taken" >&2; exit 1; }
+"$root/bin/omasizer" --monitor DP-1 800 600 >/dev/null 2>&1 && { echo "--monitor was taken without a layout" >&2; exit 1; }
+unset MONITORS
 # Only one of them, and only with a layout and a span; --minimized only right after --assist's choice.
 for args in "--assist sometimes --layout $halves --span 0 0" "--alone --zone 0 0 0.5 1" "--reflow 800 600" "--alone --assist always --layout $halves --span 0 0" \
   "--minimized --layout $halves --span 0 0" "--alone --minimized --layout $halves --span 0 0" "--assist --minimized always --layout $halves --span 0 0" \
-  "--reflow --chosen 0x123 --layout $halves --span 0 0" "--reflow --chosen [1] --layout $halves --span 0 0" "--chosen [] --layout $halves --span 0 0"; do
+  "--reflow --chosen 0x123 --layout $halves --span 0 0" "--reflow --chosen [1] --layout $halves --span 0 0" "--reflow --offered [] --layout $halves --span 0 0" "--reflow --chosen [] --offered [1] --layout $halves --span 0 0" "--reflow --chosen [] --offered [\"0x123\"] --layout $halves --span 0 0" "--chosen [] --layout $halves --span 0 0"; do
   if "$root/bin/omasizer" $args 2>/dev/null; then echo "accepted: $args" >&2; exit 1; fi
 done
 
@@ -512,10 +690,44 @@ columns="[$(tiled 0xdef 18000020 17,38 600,1150),$(tiled 0x111 18000021 631,38 6
 rm -f "$tmp/omasizer-restore.json"
 CLIENTS=$columns run --zone 0 0 0.5 1 0xdef >/dev/null
 CLIENTS=$columns run --zone 0.5 0 0.5 1 0x222 >/dev/null
-[[ $(jq -c '."0xdef".tiled' "$tmp/omasizer-restore.json") == '{"layout":"scrolling","workspace":1,"columns":[[{"address":"0xdef","stableId":"18000020"}],[{"address":"0x111","stableId":"18000021"},{"address":"0x222","stableId":"18000022"}]],"column":0,"row":0,"width":0.323}' ]] \
+[[ $(jq -c '."0xdef".tiled' "$tmp/omasizer-restore.json") == '{"layout":"scrolling","workspace":1,"monitor":"","columns":[[{"address":"0xdef","stableId":"18000020","width":0.323}],[{"address":"0x111","stableId":"18000021","width":0.323},{"address":"0x222","stableId":"18000022","width":0.323}]],"column":0,"row":0,"width":0.323}' ]] \
   || { echo "scrolling note: $(jq -c '."0xdef"' "$tmp/omasizer-restore.json")" >&2; exit 1; }
 [[ $(jq -c '."0x222".tiled | [.column, .row]' "$tmp/omasizer-restore.json") == '[1,1]' ]] || { echo "shared column note: $(jq -c '."0x222"' "$tmp/omasizer-restore.json")" >&2; exit 1; }
-layout_log() { : >"$LOG"; "$root/bin/omasizer" "$@"; { grep -E 'float|layout|swap' "$LOG" || true; } | sed -E 's/window = "address:0x[a-f0-9]+"(, )?//'; }
+# The last column fills the screen once the others have left: its width is the one noted as they did.
+rm -f "$tmp/omasizer-restore.json"
+CLIENTS="[$(tiled 0xdef 18000020 17,38 600,1150),$(tiled 0x111 18000021 631,38 850,1150)]" run --zone 0 0 0.5 1 0xdef >/dev/null
+CLIENTS="[$(win 0xdef 12 38 941 1150 | jq -c '.stableId = "18000020"'),$(tiled 0x111 18000021 17,38 1886,1150)]" run --zone 0.5 0 0.5 1 0x111 >/dev/null
+[[ $(jq -c '[."0xdef".tiled.width, ."0x111".tiled.width]' "$tmp/omasizer-restore.json") == '[0.323,0.455]' ]] || { echo "last column's width: $(cat "$tmp/omasizer-restore.json")" >&2; exit 1; }
+# Another window at that address has none.
+rm -f "$tmp/omasizer-restore.json"
+CLIENTS="[$(tiled 0xdef 18000020 17,38 600,1150),$(tiled 0x111 18000021 631,38 850,1150)]" run --zone 0 0 0.5 1 0xdef >/dev/null
+CLIENTS="[$(win 0xdef 12 38 941 1150 | jq -c '.stableId = "18000020"'),$(tiled 0x111 18000099 17,38 1886,1150)]" run --zone 0.5 0 0.5 1 0x111 >/dev/null
+[[ $(jq -c '."0x111".tiled.width' "$tmp/omasizer-restore.json") == null ]] || { echo "another window's width: $(cat "$tmp/omasizer-restore.json")" >&2; exit 1; }
+# Where Hyprland leaves a column alone at its width, a full one was made that wide since.
+rm -f "$tmp/omasizer-restore.json"
+CLIENTS="[$(tiled 0xdef 18000020 17,38 600,1150),$(tiled 0x111 18000021 631,38 850,1150)]" run --zone 0 0 0.5 1 0xdef >/dev/null
+FILLS='{"bool":false}' CLIENTS="[$(win 0xdef 12 38 941 1150 | jq -c '.stableId = "18000020"'),$(tiled 0x111 18000021 17,38 1886,1150)]" run --zone 0.5 0 0.5 1 0x111 >/dev/null
+[[ $(jq -c '."0x111".tiled.width' "$tmp/omasizer-restore.json") == 1 ]] || { echo "widened column's width: $(cat "$tmp/omasizer-restore.json")" >&2; exit 1; }
+# Unless Hyprland leaves a column alone at its width: then that is it.
+for option in '1886 {"bool":false} 1' '600 {"bool":true} 0.323'; do
+  read -r wide FILLS want <<<"$option"; export FILLS
+  rm -f "$tmp/omasizer-restore.json"
+  CLIENTS="[$(tiled 0x111 18000021 17,38 "$wide,1150")]" run --zone 0.5 0 0.5 1 0x111 >/dev/null
+  [[ $(jq -c '."0x111".tiled.width' "$tmp/omasizer-restore.json") == "$want" ]] || { echo "lone column's width: $(cat "$tmp/omasizer-restore.json")" >&2; exit 1; }
+done
+unset FILLS
+# Windows that left before are kept in the columns, each where it was, in a shared one too: whichever
+# is restored first, the others still find their place.
+rm -f "$tmp/omasizer-restore.json"
+out() { win "$1" 12 38 941 1150 | jq -c '.stableId = "'"$2"'"'; }
+CLIENTS=$columns run --zone 0 0 0.5 1 0x111 >/dev/null
+CLIENTS="[$(tiled 0xdef 18000020 17,38 600,1150),$(out 0x111 18000021),$(tiled 0x222 18000022 631,38 600,1150)]" run --zone 0.5 0 0.5 1 0xdef >/dev/null
+CLIENTS="[$(out 0xdef 18000020),$(out 0x111 18000021),$(tiled 0x222 18000022 17,38 1886,1150)]" run --zone 0.5 0 0.5 1 0x222 >/dev/null
+[[ $(jq -c '."0x222".tiled | [[.columns[] | map(.address)], .column, .row]' "$tmp/omasizer-restore.json") == '[[["0xdef"],["0x111","0x222"]],1,1]' ]] || { echo "columns that left: $(jq -c '."0x222"' "$tmp/omasizer-restore.json")" >&2; exit 1; }
+rm -f "$tmp/omasizer-restore.json"
+CLIENTS=$columns run --zone 0 0 0.5 1 0xdef >/dev/null
+CLIENTS=$columns run --zone 0.5 0 0.5 1 0x222 >/dev/null
+layout_log() { : >"$LOG"; FLOATS=${TILED-${*: -1}} "$root/bin/omasizer" "$@"; { grep -E 'float|layout|swap' "$LOG" || true; } | sed -E 's/window = "address:0x[a-f0-9]+"(, )?//'; }
 # Back in the tiling it lands after the focused column; here last. It goes left of the column that
 # was on its right, and takes its width back.
 got=$(CLIENTS="[$(tiled 0x111 18000021 17,38 600,560),$(tiled 0x222 18000022 17,608 600,560),$(tiled 0xdef 18000020 631,38 600,1150)]" layout_log --restore 0xdef)
@@ -527,13 +739,56 @@ got=$(CLIENTS="[$(tiled 0xdef 18000020 17,38 600,1150),$(tiled 0x111 18000021 63
 echo '{"0x111":{"box":[631,38,600,560],"floating":false,"fullscreen":0,"stableId":"18000021","seq":1,"tiled":{"layout":"scrolling","workspace":1,"columns":[[{"address":"0xdef","stableId":"18000020"}],[{"address":"0x111","stableId":"18000021"},{"address":"0x222","stableId":"18000022"}]],"column":1,"row":0,"width":0.323}}}' >"$tmp/omasizer-restore.json"
 got=$(CLIENTS="[$(tiled 0xdef 18000020 17,38 600,1150),$(tiled 0x222 18000022 631,38 600,1150),$(tiled 0x111 18000021 1245,38 600,1150)]" layout_log --restore 0x111)
 [[ $got == $'hl.dsp.window.float({ action = "disable" })\nhl.dsp.layout("swapcol l")\nhl.dsp.layout("consume_or_expel next")\nhl.dsp.window.swap({ direction = "u" })' ]] || { echo "row restore: $got" >&2; exit 1; }
+# Whatever acts on the focused window runs in one go with focusing the right one, so a pointer that
+# moves meanwhile can't turn it on another window.
+in_one_go() { ! grep -qE 'hl.dsp.layout|direction = ' <(grep -v "$1" "$LOG.eval") && [[ $(grep -cE 'hl.dsp.layout|direction = ' "$LOG.eval") == "$(grep -cE 'hl.dsp.layout|direction = ' "$LOG")" ]]; }
+echo '{"0x111":{"box":[631,38,600,560],"floating":false,"fullscreen":0,"stableId":"18000021","seq":1,"tiled":{"layout":"scrolling","workspace":1,"columns":[[{"address":"0xdef","stableId":"18000020"}],[{"address":"0x111","stableId":"18000021"},{"address":"0x222","stableId":"18000022"}]],"column":1,"row":0,"width":0.323}}}' >"$tmp/note"
+row="[$(tiled 0xdef 18000020 17,38 600,1150),$(tiled 0x222 18000022 631,38 600,1150),$(tiled 0x111 18000021 1245,38 600,1150)]"
+cp "$tmp/note" "$tmp/omasizer-restore.json"; : >"$LOG.eval"; CLIENTS=$row layout_log --restore 0x111 >/dev/null
+in_one_go 'w.address == "0x111".*focus({ window = "address:0x111" })' || { echo "scrolling restore, loose focus: $(cat "$LOG.eval")" >&2; exit 1; }
+# Where Hyprland can't run it so, each is sent as before.
+cp "$tmp/note" "$tmp/omasizer-restore.json"
+[[ $(NOEVAL=1 CLIENTS=$row layout_log --restore 0x111) == "$got" ]] || { echo "row restore without eval: $(cat "$LOG")" >&2; exit 1; }
+cp "$tmp/note" "$tmp/omasizer-restore.json"
+# A maximized or fullscreen window is a column like any other there, noted and counted: its width is
+# the screen's meanwhile, so none is noted.
+cp "$tmp/omasizer-restore.json" "$tmp/kept"; rm "$tmp/omasizer-restore.json"
+wide=$(tiled 0x222 18000022 1245,38 1886,1150 | jq -c '.fullscreen = 1')
+CLIENTS="[$(tiled 0xdef 18000020 17,38 600,1150),$(tiled 0x111 18000021 631,38 600,1150),$wide]" run --zone 0 0 0.5 1 0xdef >/dev/null
+[[ $(jq -c '."0xdef".tiled.columns | map(map([.address, .width]))' "$tmp/omasizer-restore.json") == '[[["0xdef",0.323]],[["0x111",0.323]],[["0x222",null]]]' ]] || { echo "maximized column's note: $(cat "$tmp/omasizer-restore.json")" >&2; exit 1; }
+got=$(CLIENTS="[$(tiled 0x111 18000021 17,38 600,1150),$(jq -c '.at[0] = 631' <<<"$wide"),$(tiled 0xdef 18000020 2531,38 600,1150)]" layout_log --restore 0xdef)
+[[ $(grep -c 'swapcol l' <<<"$got") == 2 ]] || { echo "restore past a maximized column: $got" >&2; exit 1; }
+mv "$tmp/kept" "$tmp/omasizer-restore.json"
 # On another layout now, it is only tiled.
 got=$(WORKSPACES='[{"id":1,"tiledLayout":"dwindle"}]' CLIENTS="[$(tiled 0xdef 18000020 17,38 600,1150),$(tiled 0x222 18000022 631,38 600,1150),$(tiled 0x111 18000021 1245,38 600,1150)]" layout_log --restore 0x111)
-[[ $got == '' ]] || { echo "layout changed restore: $got" >&2; exit 1; }
+[[ $got == 'hl.dsp.window.float({ action = "disable" })' ]] || { echo "layout changed restore: $got" >&2; exit 1; }
 # Dwindle: the window that grew into its place is split again on that side, with its old share.
 echo '{"0x111":{"box":[631,38,400,1150],"floating":false,"fullscreen":0,"stableId":"18000021","seq":1,"tiled":{"layout":"dwindle","workspace":1,"box":[631,38,400,1150],"others":[{"address":"0xdef","stableId":"18000020","box":[17,38,600,1150]},{"address":"0x222","stableId":"18000022","box":[1045,38,860,1150]}]}}}' >"$tmp/omasizer-restore.json"
+: >"$LOG.eval"
 got=$(WORKSPACES='[{"id":1,"tiledLayout":"dwindle"}]' CLIENTS="[$(tiled 0xdef 18000020 17,38 600,1150),$(tiled 0x222 18000022 631,38 1274,1150),$(tiled 0x111 18000021 631,38 400,1150)]" layout_log --restore 0x111)
 [[ $got == $'hl.dsp.layout("preselect l")\nhl.dsp.window.float({ action = "disable" })\nhl.dsp.layout("splitratio 0.639 exact")' ]] || { echo "dwindle restore: $got" >&2; exit 1; }
+grep -q 'w.address == "0x222".*preselect l.*float({ window = "address:0x111"' "$LOG.eval" && in_one_go 'preselect\|w.address == "0x111".*splitratio' || { echo "dwindle restore, loose focus: $(cat "$LOG.eval")" >&2; exit 1; }
+# The window to act on gone, so that another keeps the focus, nothing is done to that one; what names
+# its window still is.
+if command -v lua >/dev/null; then
+  got=$(lua - "$LOG.eval" <<'LUA'
+local function named(kind) return function(what) return kind .. (type(what) == "table" and ":" .. tostring(what.window) or "") end end
+hl = { get_active_window = function() return { address = "0xc" } end, dispatch = print,
+  dsp = { focus = named("focus"), layout = named("layout"), window = { float = named("float"), swap = named("swap") } } }
+for line in io.lines(arg[1]) do if line ~= "" then assert(load(line))() end end
+LUA
+  )
+  [[ $got == $'focus:address:0x222\nfloat:address:0x111\nfocus:address:0x111' ]] || { echo "acted on another window: $got" >&2; exit 1; }
+fi
+# Tiled again by hand meanwhile, it is floated first: it can only be put back in its place coming in.
+echo '{"0x111":{"box":[631,38,400,1150],"floating":false,"fullscreen":0,"stableId":"18000021","seq":1,"tiled":{"layout":"dwindle","workspace":1,"box":[631,38,400,1150],"others":[{"address":"0xdef","stableId":"18000020","box":[17,38,600,1150]},{"address":"0x222","stableId":"18000022","box":[1045,38,860,1150]}]}}}' >"$tmp/omasizer-restore.json"
+got=$(TILED="" WORKSPACES='[{"id":1,"tiledLayout":"dwindle"}]' CLIENTS="[$(tiled 0xdef 18000020 17,38 600,1150),$(tiled 0x222 18000022 631,38 1274,1150),$(tiled 0x111 18000021 631,38 400,1150)]" layout_log --restore 0x111)
+[[ $got == $'hl.dsp.window.float({ action = "enable" })\nhl.dsp.layout("preselect l")\nhl.dsp.window.float({ action = "disable" })\nhl.dsp.layout("splitratio 0.639 exact")' ]] || { echo "retiled dwindle restore: $got" >&2; exit 1; }
+# The same with its screen moved on the desktop since, by 1920 px, the windows on it along.
+echo '{"0x111":{"box":[631,38,400,1150],"floating":false,"fullscreen":0,"stableId":"18000021","seq":1,"tiled":{"layout":"dwindle","workspace":1,"monitor":"DP-1","area":[0,26,1920,1174],"box":[631,38,400,1150],"others":[{"address":"0xdef","stableId":"18000020","box":[17,38,600,1150]},{"address":"0x222","stableId":"18000022","box":[1045,38,860,1150]}]}}}' >"$tmp/omasizer-restore.json"
+got=$(MONITORS='[{"id":0,"name":"DP-1","x":1920,"y":0,"width":3200,"height":2000,"scale":1.6666666,"transform":0,"reserved":[0,26,0,0],"activeWorkspace":{"id":1}}]' WORKSPACES='[{"id":1,"monitor":"DP-1","tiledLayout":"dwindle"}]' \
+  CLIENTS="[$(tiled 0xdef 18000020 1937,38 600,1150),$(tiled 0x222 18000022 2551,38 1274,1150),$(tiled 0x111 18000021 2551,38 400,1150)]" layout_log --restore 0x111)
+[[ $got == $'hl.dsp.layout("preselect l")\nhl.dsp.window.float({ action = "disable" })\nhl.dsp.layout("splitratio 0.639 exact")' ]] || { echo "dwindle restore, screen moved: $got" >&2; exit 1; }
 # A whole workspace goes back the last window first, each as its own restore.
 echo '{"0xdef":{"box":[1,2,300,200],"floating":true,"fullscreen":0,"stableId":"18000020","seq":100},"0x222":{"box":[5,6,300,200],"floating":true,"fullscreen":0,"stableId":"18000022","seq":200},"0x111":{"box":[9,9,300,200],"floating":true,"fullscreen":0,"stableId":"18000099","seq":300}}' >"$tmp/omasizer-restore.json"
 : >"$LOG"; CLIENTS=$columns "$root/bin/omasizer" --restore-workspace 0xdef
